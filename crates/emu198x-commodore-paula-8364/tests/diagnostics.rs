@@ -1,4 +1,6 @@
-use commodore_paula_8364::{AudioField, Paula8364, PaulaAudioDmaState, PaulaChannel, bits::*};
+use emu198x_commodore_paula_8364::{
+    AudioField, Paula8364, PaulaAudioDmaState, PaulaChannel, bits::*,
+};
 
 #[test]
 fn interrupt_diagnostic_snapshot_exposes_registers_active_sources_and_ipl() {

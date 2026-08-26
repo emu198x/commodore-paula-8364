@@ -10,7 +10,7 @@
 //! machine archive held POTGO state inline. The tests describe the
 //! contract for the fresh implementation.
 
-use commodore_paula_8364::{Paula8364, bits::*};
+use emu198x_commodore_paula_8364::{Paula8364, bits::*};
 
 #[test]
 fn potgo_pure_store_for_out_and_dat_bits_strobe_bit_does_not_latch() {

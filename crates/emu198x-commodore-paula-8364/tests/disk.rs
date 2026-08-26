@@ -9,7 +9,7 @@
 //!   - Byte pacing is 56 PAL CCK (2 µs FAST/MFM) or 112 CCK (4 µs slow).
 //!   - The disk PLL consumes 16 bit-cells per word in variable-rate mode.
 
-use commodore_paula_8364::{
+use emu198x_commodore_paula_8364::{
     DISK_DMA_FIFO_WORD_CAPACITY, DiskDmaFifoDirection, IntSource, Paula8364, bits::*,
 };
 

@@ -11,7 +11,7 @@
 //!    machine-crate custom-register bus).
 //!  - 14 sources map to 6 CPU interrupt levels, highest wins.
 
-use commodore_paula_8364::{IntSource, Paula8364, bits::*};
+use emu198x_commodore_paula_8364::{IntSource, Paula8364, bits::*};
 
 // ────────────────────────────────────────────────────────────────
 // SET/CLEAR semantics

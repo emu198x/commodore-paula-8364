@@ -6,7 +6,7 @@
 //! value. Stereo routing: 1+2 → L, 0+3 → R. Modulator channels are
 //! muted from the mix.
 
-use commodore_paula_8364::{AudioField, IntSource, Paula8364, bits::*};
+use emu198x_commodore_paula_8364::{AudioField, IntSource, Paula8364, bits::*};
 
 fn zero_reader(_: u32) -> u8 {
     0

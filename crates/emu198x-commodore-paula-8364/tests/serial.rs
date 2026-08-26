@@ -20,7 +20,7 @@
 //! contract; together with the machine-level tests in
 //! `paula_phase2_machine.rs` they pin it down.
 
-use commodore_paula_8364::{IntSource, Paula8364, bits::*};
+use emu198x_commodore_paula_8364::{IntSource, Paula8364, bits::*};
 
 #[test]
 fn serdatr_default_has_tbe_and_tsre_set() {

@@ -14,7 +14,7 @@
 //!   bits 7-4  USE3P3..USE0P1  (N modulates N+1 period)
 //!   bits 3-0  USE3V2..USE0V1  (N modulates N+1 volume)
 
-use commodore_paula_8364::{Paula8364, bits::*};
+use emu198x_commodore_paula_8364::{Paula8364, bits::*};
 
 // ────────────────────────────────────────────────────────────────
 // SET/CLEAR
