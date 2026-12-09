@@ -16,7 +16,8 @@ permissions:
 jobs:
   release-plz:
     name: Release-plz
-    uses: stevehill1981/198x-workflows/.github/workflows/release-plz.yml@v1
+    # Pilot of stevehill1981/198x-workflows#21; returns to @v1 once it is tagged.
+    uses: stevehill1981/198x-workflows/.github/workflows/release-plz.yml@feat/downstream-check
     # Named, not `inherit`: GitHub passes inherited secrets only within one
     # organisation or enterprise, and the shared workflow is in a personal
     # account. A secret this org lacks is passed empty.
@@ -26,3 +27,4 @@ jobs:
       DISCORD_RELEASE_WEBHOOK_ALL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_ALL }}
     with:
       announce: true
+      workflows-ref: feat/downstream-check
