@@ -667,7 +667,11 @@ impl AudioChannel {
                 // and raise the startup interrupt (the CPU uses it to
                 // swap double-buffer pointers).
                 self.ptr = self.lc & 0x00FF_FFFE;
-                self.words_remaining = self.programmed_length_words();
+                // The length counter was loaded from AUDxLEN when DMA came
+                // on (lencntrld on 000→001, HRM fig. 5-8), so a later
+                // AUDxLEN write only sets the next loop. Undo the dummy
+                // word's count rather than reloading from AUDxLEN.
+                self.words_remaining = self.words_remaining.saturating_add(1);
                 self.state = AudioState::WaitWord2;
                 self.dma_requests_pending = self.dma_requests_pending.saturating_add(1);
                 true
