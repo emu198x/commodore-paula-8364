@@ -19,12 +19,8 @@ jobs:
   # (stevehill1981/198x-workflows).
   rust:
     name: Rust
-    # Pilot of stevehill1981/198x-workflows#21; returns to @v1 once it is tagged.
-    uses: stevehill1981/198x-workflows/.github/workflows/rust-ci.yml@feat/downstream-check
+    uses: stevehill1981/198x-workflows/.github/workflows/rust-ci.yml@v1
     with:
-      workflows-ref: feat/downstream-check
-      # Nothing here needs it: the pilot exercises the shared install script.
-      linux-packages: sl
       # Ratchet up as tests grow; never down. Corpus tests are ignored here
       # and run nightly, so this measures the unit and fixture-free tests.
       coverage-floor: 95
