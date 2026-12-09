@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.1...emu198x-commodore-paula-8364-v0.7.2) - 2026-12-09
+
+### Fixed
+
+- *(audio)* keep the length loaded when DMA turns on
+
 ## [0.7.1] - 2026-12-01
 
 ### Changed
