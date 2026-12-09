@@ -324,6 +324,32 @@ fn dma_startup_outputs_high_byte_of_first_sample_word() {
 }
 
 #[test]
+fn dma_startup_keeps_the_length_loaded_when_dma_turned_on() {
+    // HRM fig. 5-8: lencntrld happens on 000→001, when AUDxON rises, and
+    // not on the dummy word. A player may write the loop length to
+    // AUDxLEN before the first slot is granted; the first pass must
+    // still run the length that was in AUDxLEN at DMA on.
+    let mut p = Paula8364::new();
+    p.write_audio(0, AudioField::LcHi, 0);
+    p.write_audio(0, AudioField::LcLo, 0x1000);
+    p.write_audio(0, AudioField::Len, 4);
+    p.write_audio(0, AudioField::Vol, 64);
+
+    p.tick_audio_cck(DMA_MASTER | DMA_AUD0, None, zero_reader);
+    p.write_audio(0, AudioField::Len, 1);
+
+    // Word 1 (dummy) then word 2, the first real word.
+    p.tick_audio_cck(DMA_MASTER | DMA_AUD0, Some(0), zero_reader);
+    p.tick_audio_cck(DMA_MASTER | DMA_AUD0, Some(0), zero_reader);
+
+    let words_remaining = p.audio_diagnostic_snapshot().channels[0].words_remaining;
+    assert_eq!(
+        words_remaining, 3,
+        "first pass runs the four words latched at DMA on"
+    );
+}
+
+#[test]
 fn dma_disabled_during_startup_wait_returns_to_idle_without_irq() {
     let mut p = Paula8364::new();
     p.write_audio(0, AudioField::LcHi, 0);
