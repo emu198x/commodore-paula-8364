@@ -9,7 +9,8 @@ edition.workspace = true
 version = "0.7.2"
 license.workspace = true
 repository.workspace = true
-readme = "README.md"
+# The repository README, so crates.io shows the same page as GitHub.
+readme = "../../README.md"
 keywords = ["amiga", "paula", "8364", "audio-chip", "emulator"]
 categories = ["emulators", "multimedia::audio"]
 

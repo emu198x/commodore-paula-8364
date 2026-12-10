@@ -5,7 +5,7 @@ as a Rust crate you can use on its own.
 
 | Crate | Registry |
 |---|---|
-| [`emu198x-commodore-paula-8364`](crates/emu198x-commodore-paula-8364) | [crates.io](https://crates.io/crates/emu198x-commodore-paula-8364) |
+| [`emu198x-commodore-paula-8364`](https://github.com/emu198x/commodore-paula-8364/tree/main/crates/emu198x-commodore-paula-8364) | [crates.io](https://crates.io/crates/emu198x-commodore-paula-8364) |
 
 Part of [Emu198x](https://emu198x.github.io/), a family of cycle-accurate
 retro-computing emulators. The Amiga machines use it, and so does
@@ -26,10 +26,24 @@ program that only wants audio need not drive the disk side.
 The crate knows nothing about the rest of the machine. The caller supplies
 the clock, grants DMA slots and reads chip memory.
 
+It models a single 8364 and makes no distinction between chip revisions. I
+have not checked whether any revision behaves differently.
+
+## Using it
+
+```rust
+use emu198x_commodore_paula_8364::Paula8364;
+
+let mut paula = Paula8364::new();
+```
+
+The [API documentation](https://docs.rs/emu198x-commodore-paula-8364) is on
+docs.rs.
+
 ## How it is checked
 
 Each row is a group of tests in
-[`tests/`](crates/emu198x-commodore-paula-8364/tests). "Reference
+[`tests/`](https://github.com/emu198x/commodore-paula-8364/tree/main/crates/emu198x-commodore-paula-8364/tests). "Reference
 emulators" means behaviour compared with WinUAE or vAmiga, which are
 implementations, not measurements of hardware.
 
@@ -45,14 +59,15 @@ implementations, not measurements of hardware.
 | Controller ports | *Amiga Hardware Reference Manual*; button bits against WinUAE and vAmiga |
 
 No test here compares the crate with a recording from a real Amiga. The
-[audio conformance corpus](test-data/commodore/amiga/paula-audio) is built
+[audio conformance corpus](https://github.com/emu198x/commodore-paula-8364/tree/main/test-data/commodore/amiga/paula-audio) is built
 so that such recordings can be added.
 
 ## Known accuracy bugs
 
 Every Emu198x chip shares one issue tracker, in the
 [emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Acommodore-paula-8364),
-where Paula's issues carry the `chip:commodore-paula-8364` label.
+where Paula's issues carry the `chip:commodore-paula-8364` label. This list
+was last checked against it on 10 December 2026.
 
 - **POTGOR reads the wrong value.** With POTGO never written, an A500 reads
   `$0500`; this crate reads `$5F00`. It echoes the output bits and reports
@@ -109,7 +124,8 @@ fails without it.
 
 ## Releases and licence
 
-The crate is versioned on its own and bumps only when it changes. Releases go
+The crate is versioned on its own and bumps only when it changes; see the
+[changelog](https://github.com/emu198x/commodore-paula-8364/blob/main/crates/emu198x-commodore-paula-8364/CHANGELOG.md). Releases go
 through release-plz: merging its release pull request tags the crate and
 publishes it.
 
