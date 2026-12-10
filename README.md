@@ -50,9 +50,9 @@ so that such recordings can be added.
 
 ## Known accuracy bugs
 
-Most of these were found by running a whole Amiga, so they are tracked in
-the [emulator's repository](https://github.com/emu198x/emu198x). Issues
-filed here are listed too.
+Every Emu198x chip shares one issue tracker, in the
+[emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Acommodore-paula-8364),
+where Paula's issues carry the `chip:commodore-paula-8364` label.
 
 - **POTGOR reads the wrong value.** With POTGO never written, an A500 reads
   `$0500`; this crate reads `$5F00`. It echoes the output bits and reports
@@ -91,11 +91,11 @@ These are places where I don't know that the crate is right.
 
 ## Reporting a difference from real hardware
 
-[Open an issue here](https://github.com/emu198x/commodore-paula-8364/issues/new/choose)
-if the difference is in Paula itself. If you found it running a whole Amiga
-and are not sure which chip is at fault, file it on
-[emu198x/emu198x](https://github.com/emu198x/emu198x/issues/new/choose)
-instead; either place is fine.
+Open an issue on
+[emu198x/emu198x](https://github.com/emu198x/emu198x/issues/new/choose),
+whether you use this crate on its own or inside the emulator. This
+repository takes pull requests but not issues, so that every report is in
+one place and nobody has to know which chip is at fault before filing.
 
 The most useful reports name the Amiga model and revision, include the
 program or register sequence, and say what real hardware does and how you
