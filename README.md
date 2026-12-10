@@ -7,9 +7,9 @@ as a Rust crate you can use on its own.
 |---|---|
 | [`emu198x-commodore-paula-8364`](crates/emu198x-commodore-paula-8364) | [crates.io](https://crates.io/crates/emu198x-commodore-paula-8364) |
 
-Part of [Emu198x](https://github.com/emu198x/emu198x), a family of
-cycle-accurate retro-computing emulators. The Amiga machines use it, and so
-does Play198x for tracker music.
+Part of [Emu198x](https://emu198x.github.io/), a family of cycle-accurate
+retro-computing emulators. The Amiga machines use it, and so does
+[Play198x](https://play198x.github.io/) for tracker music.
 
 ## What it models
 
@@ -50,8 +50,9 @@ so that such recordings can be added.
 
 ## Known accuracy bugs
 
-Bugs are tracked in the emulator's repository, because most are found by
-running whole machines.
+Most of these were found by running a whole Amiga, so they are tracked in
+the [emulator's repository](https://github.com/emu198x/emu198x). Issues
+filed here are listed too.
 
 - **POTGOR reads the wrong value.** With POTGO never written, an A500 reads
   `$0500`; this crate reads `$5F00`. It echoes the output bits and reports
@@ -90,8 +91,12 @@ These are places where I don't know that the crate is right.
 
 ## Reporting a difference from real hardware
 
-Open an issue on
-[emu198x/emu198x](https://github.com/emu198x/emu198x/issues/new/choose).
+[Open an issue here](https://github.com/emu198x/commodore-paula-8364/issues/new/choose)
+if the difference is in Paula itself. If you found it running a whole Amiga
+and are not sure which chip is at fault, file it on
+[emu198x/emu198x](https://github.com/emu198x/emu198x/issues/new/choose)
+instead; either place is fine.
+
 The most useful reports name the Amiga model and revision, include the
 program or register sequence, and say what real hardware does and how you
 know: a manual page, a recording, or a test from a suite such as vAmigaTS.
