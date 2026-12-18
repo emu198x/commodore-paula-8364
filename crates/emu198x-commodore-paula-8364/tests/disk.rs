@@ -4,7 +4,8 @@
 //!
 //! Key invariants:
 //!   - DSKLEN DMAEN write must be doubled to actually start DMA.
-//!   - Bit-15=0 DSKLEN write disarms the flip-flop (HRM "$4000 safety").
+//!   - Bit-15=0 DSKLEN write disarms the flip-flop and stops any transfer
+//!     in progress without raising DSKBLK (HRM "$4000 safety").
 //!   - DSKBYTR.DSKBYT clears on read; WORDEQUAL latches with a delay.
 //!   - Byte pacing is 56 PAL CCK (2 µs FAST/MFM) or 112 CCK (4 µs slow).
 //!   - The disk PLL consumes 16 bit-cells per word in variable-rate mode.
@@ -83,6 +84,150 @@ fn second_dsklen_arm_clears_fifo_and_selects_the_new_direction() {
     );
     assert!(snapshot.disk_dma_fifo_empty);
     assert_eq!(snapshot.disk_dma_fifo_count, 0);
+}
+
+// ────────────────────────────────────────────────────────────────
+// DSKLEN with DMAEN clear stops a transfer
+//
+// Amiga Hardware Reference Manual, 3rd edition (Commodore-Amiga,
+// Addison-Wesley, 1991), chapter 8, "DSKLEN - Length, Direction, DMA
+// Enable", page 247: step 2 of the arming sequence sets
+// DSKLEN to $4000, "thereby forcing the DMA for the disk to be turned
+// off", and step 5 sets it back to $4000 after the DMA is complete "to
+// prevent accidental writes to the disk". The write is a stop, not a
+// completion, so it raises no DSKBLK.
+// ────────────────────────────────────────────────────────────────
+
+#[test]
+fn dsklen_4000_stops_a_read_transfer_in_progress() {
+    let mut p = Paula8364::new();
+    let read = DSKLEN_DMAEN | 4;
+    p.write_dsklen(read);
+    p.write_dsklen(read);
+    p.receive_disk_read_word(0x1111);
+    p.receive_disk_read_word(0x2222);
+    assert_eq!(p.service_disk_read_dma_slot(), Some(0x1111));
+    assert!(p.disk_dma_slot_requested());
+
+    p.write_dsklen(DSKLEN_WRITE);
+
+    let stopped = p.disk_diagnostic_snapshot();
+    assert!(!stopped.disk_dma_pending, "$4000 turns disk DMA off");
+    assert!(!stopped.dsklen_armed);
+    assert_eq!(stopped.disk_dma_words_remaining, 0);
+    assert!(stopped.disk_dma_fifo_empty, "the FIFO offers no more words");
+    assert_eq!(stopped.disk_dma_fifo_direction, None);
+    assert!(!p.disk_dma_slot_requested());
+    assert_eq!(p.disk_dma_slot_request_mask(), 0);
+    assert_eq!(p.service_disk_read_dma_slot(), None);
+    assert_eq!(
+        p.intreq() & IntSource::DskBlk.mask(),
+        0,
+        "a stopped transfer is not a finished one"
+    );
+
+    p.receive_disk_read_word(0x3333);
+    assert!(
+        p.disk_diagnostic_snapshot().disk_dma_fifo_empty,
+        "later drive words must not refill the FIFO"
+    );
+    assert_eq!(p.service_disk_read_dma_slot(), None);
+    assert_eq!(p.intreq() & IntSource::DskBlk.mask(), 0);
+}
+
+#[test]
+fn dsklen_4000_cancels_a_read_waiting_for_wordsync() {
+    let mut p = Paula8364::new();
+    p.set_dsksync(0x4489);
+    p.write_adkcon(INT_SETCLR | ADKCON_WORDSYNC);
+    let read = DSKLEN_DMAEN | 2;
+    p.write_dsklen(read);
+    p.write_dsklen(read);
+    p.receive_disk_read_word(0xAAAA);
+    assert!(p.disk_diagnostic_snapshot().disk_dma_wordsync_waiting);
+
+    p.write_dsklen(DSKLEN_WRITE);
+    assert!(!p.disk_diagnostic_snapshot().disk_dma_wordsync_waiting);
+
+    p.receive_disk_read_word(0x4489);
+    p.receive_disk_read_word(0x1234);
+    let after = p.disk_diagnostic_snapshot();
+    assert!(!after.disk_dma_pending);
+    assert!(after.disk_dma_fifo_empty);
+    assert!(
+        !p.disk_dma_slot_requested(),
+        "a sync mark after the stop must not restart the transfer"
+    );
+    assert_eq!(p.service_disk_read_dma_slot(), None);
+    assert_eq!(p.intreq() & IntSource::DskBlk.mask(), 0);
+}
+
+#[test]
+fn dsklen_4000_stops_a_write_transfer_in_progress() {
+    let mut p = Paula8364::new();
+    let write = DSKLEN_DMAEN | DSKLEN_WRITE | 4;
+    p.write_dsklen(write);
+    p.write_dsklen(write);
+    assert!(p.accept_disk_write_dma_slot(0x1111));
+    assert!(p.accept_disk_write_dma_slot(0x2222));
+    assert!(p.disk_dma_write_active());
+
+    p.write_dsklen(DSKLEN_WRITE);
+
+    let stopped = p.disk_diagnostic_snapshot();
+    assert!(!stopped.disk_dma_pending);
+    assert!(!stopped.disk_dma_is_write);
+    assert_eq!(stopped.disk_dma_words_remaining, 0);
+    assert!(stopped.disk_dma_fifo_empty);
+    assert_eq!(stopped.disk_dma_fifo_direction, None);
+    assert!(!p.disk_dma_write_active());
+    assert!(!p.disk_write_dma_slot_requested());
+    assert!(!p.disk_dma_slot_requested());
+    assert!(!p.accept_disk_write_dma_slot(0x3333));
+    assert_eq!(
+        p.take_disk_write_stream_word(),
+        None,
+        "no fetched word reaches the disk after the stop"
+    );
+    assert!(!p.disk_write_stream_active());
+    assert_eq!(p.intreq() & IntSource::DskBlk.mask(), 0);
+}
+
+#[test]
+fn dsklen_4000_after_write_dskblk_leaves_accepted_words_drainable() {
+    // Step 5 of the manual's sequence writes $4000 once the DMA is
+    // complete. This crate raises DSKBLK when it accepts the last
+    // chip-RAM word, so that write must not discard words still
+    // waiting for the disk.
+    let mut p = Paula8364::new();
+    let write = DSKLEN_DMAEN | DSKLEN_WRITE | 2;
+    p.write_dsklen(write);
+    p.write_dsklen(write);
+    assert!(p.accept_disk_write_dma_slot(0x1111));
+    assert!(p.accept_disk_write_dma_slot(0x2222));
+    assert_ne!(p.intreq() & IntSource::DskBlk.mask(), 0);
+
+    p.write_dsklen(DSKLEN_WRITE);
+
+    assert!(p.disk_write_stream_active());
+    assert_eq!(p.take_disk_write_stream_word(), Some(0x1111));
+    assert_eq!(p.take_disk_write_stream_word(), Some(0x2222));
+    assert_eq!(p.take_disk_write_stream_word(), None);
+}
+
+#[test]
+fn dsklen_4000_stop_still_needs_two_dmaen_writes_to_restart() {
+    let mut p = Paula8364::new();
+    let read = DSKLEN_DMAEN | 2;
+    p.write_dsklen(read);
+    p.write_dsklen(read);
+    p.write_dsklen(DSKLEN_WRITE);
+
+    p.write_dsklen(read);
+    assert!(!p.disk_dma_pending(), "one DMAEN write only arms");
+    p.write_dsklen(read);
+    assert!(p.disk_dma_pending());
+    assert_eq!(p.disk_diagnostic_snapshot().disk_dma_words_remaining, 2);
 }
 
 // ────────────────────────────────────────────────────────────────
