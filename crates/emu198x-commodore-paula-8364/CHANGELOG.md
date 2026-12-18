@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.2...emu198x-commodore-paula-8364-v0.7.3) - 2026-12-18
+
+### Fixed
+
+- Stop a disk transfer when DSKLEN is written with DMAEN clear
+
 ## [0.7.2](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.1...emu198x-commodore-paula-8364-v0.7.2) - 2026-12-09
 
 ### Fixed
