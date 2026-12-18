@@ -1641,8 +1641,28 @@ impl Paula8364 {
                 self.dsklen_armed = true;
             }
         } else {
+            // Amiga Hardware Reference Manual, 3rd edition, chapter 8,
+            // "DSKLEN - Length, Direction, DMA Enable": writing $4000
+            // forces disk DMA off. A transfer in
+            // progress stops without DSKBLK. Words a finished write left
+            // in the FIFO still drain, so the manual's step 5 ($4000
+            // after completion) loses nothing.
             self.dsklen_armed = false;
+            if self.disk_dma_pending {
+                self.stop_disk_dma();
+            }
         }
+    }
+
+    /// End the in-flight disk DMA transfer without completing it: drop
+    /// transfer state and the FIFO, and raise no DSKBLK.
+    fn stop_disk_dma(&mut self) {
+        self.disk_dma_pending = false;
+        self.disk_dma_words_remaining = 0;
+        self.disk_dma_is_write = false;
+        self.disk_dma_wordsync_waiting = false;
+        self.disk_dma_fifo.clear();
+        self.disk_dma_fifo_direction = None;
     }
 
     /// Atomically end the in-flight disk DMA transfer: clear pending
