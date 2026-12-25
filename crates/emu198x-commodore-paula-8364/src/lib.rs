@@ -1571,6 +1571,28 @@ impl Paula8364 {
         (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0))
     }
 
+    /// What the four channels are putting out, packed into one value.
+    ///
+    /// While this and the [`AudioControls`] stay the same, so does
+    /// [`Self::mix_audio_stereo`], and comparing it is much cheaper than
+    /// mixing. The packing itself is not meaningful.
+    #[must_use]
+    #[inline]
+    pub fn output_levels(&self) -> u64 {
+        let mut levels = 0;
+        for channel in &self.audio {
+            let level = u16::from(channel.output_sample as u8) << 8 | u16::from(channel.vol);
+            levels = levels << 16 | u64::from(level);
+        }
+        // Attached channels are muted. Volume needs seven bits, which leaves
+        // the eighth of each channel free to say so.
+        let attached = u64::from((self.adkcon | self.adkcon >> 4) & 0xF);
+        for channel in 0..4 {
+            levels ^= (attached >> channel & 1) << (channel * 16 + 7);
+        }
+        levels
+    }
+
     fn audio_channel_is_modulator(&self, index: usize) -> bool {
         (self.adkcon & ADKCON_USE_VOL[index] != 0) || (self.adkcon & ADKCON_USE_PER[index] != 0)
     }
@@ -2436,6 +2458,26 @@ mod tests {
         assert!(!p.audio_controls().channel(PaulaChannel::Channel0).enabled());
         assert_eq!(p.read_audio(0, AudioField::Vol), 64);
         assert_eq!(p.read_audio(0, AudioField::Dat), 0x7F00);
+    }
+
+    #[test]
+    fn output_levels_change_whenever_the_mix_does() {
+        let mut p = Paula8364::new();
+        let mut seen = std::collections::HashMap::new();
+        for step in 0..20_000_u32 {
+            let random = step.wrapping_mul(0x9E37_79B9).rotate_left(11) ^ step;
+            let channel = (random >> 28) as usize & 3;
+            match random >> 26 & 3 {
+                0 => p.audio[channel].output_sample = random as i8,
+                1 => p.audio[channel].write_volume(random as u16),
+                // Attach or detach one channel's volume or period.
+                2 => p.write_adkcon((random as u16 & 0x8000) | 1 << (random >> 16 & 7)),
+                _ => {}
+            }
+            let mix = p.mix_audio_stereo();
+            assert_eq!(*seen.entry(p.output_levels()).or_insert(mix), mix);
+        }
+        assert!(seen.len() > 1_000);
     }
 
     #[test]
