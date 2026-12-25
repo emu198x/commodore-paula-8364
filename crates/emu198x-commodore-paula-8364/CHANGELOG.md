@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.3...emu198x-commodore-paula-8364-v0.7.4) - 2026-12-25
+
+### Performance
+
+- Let a host skip mixing sound that hasn't changed
+
 ## [0.7.3](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.2...emu198x-commodore-paula-8364-v0.7.3) - 2026-12-18
 
 ### Fixed
