@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.4...emu198x-commodore-paula-8364-v0.7.5) - 2026-12-26
+
+### Performance
+
+- *(paula)* let the audio channels sleep between samples
+
 ## [0.7.4](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.3...emu198x-commodore-paula-8364-v0.7.4) - 2026-12-25
 
 ### Performance
