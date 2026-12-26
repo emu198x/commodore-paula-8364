@@ -781,6 +781,122 @@ impl AudioChannel {
     }
 }
 
+/// The DMACON bits that decide which channels have DMA.
+const DMA_AUDIO: u16 = DMA_MASTER | DMA_AUD0 | DMA_AUD1 | DMA_AUD2 | DMA_AUD3;
+
+/// The four channels, and how long they can be left alone.
+///
+/// Between one byte and the next a playing channel only counts down. So once
+/// a colour clock has finished, the chip works out how many more would do
+/// nothing else, and sleeps through them: each takes one off `quiet` and
+/// leaves the channels as they were. [`Self::awake`] puts the time slept on
+/// the counters, and is the only way to change a channel.
+///
+/// Sleep never shows from outside. A chip saved while asleep saves the same
+/// bytes as one that was awake throughout.
+#[derive(Debug, Clone, Copy, Default)]
+struct AudioChannels {
+    channels: [AudioChannel; 4],
+    /// Colour clocks this sleep can last. Zero while awake.
+    span: u32,
+    /// Colour clocks of it that are left.
+    quiet: u32,
+    /// The audio bits of DMACON when the sleep began.
+    dmacon: u16,
+    /// [`Paula8364::output_levels`] for the whole sleep.
+    levels: u64,
+}
+
+impl AudioChannels {
+    /// The channels, with the time slept put on their counters.
+    fn settled(&self) -> [AudioChannel; 4] {
+        let slept = self.span - self.quiet;
+        self.channels.map(|mut channel| {
+            if channel.state == AudioState::Playing {
+                channel.period_counter -= slept;
+            }
+            channel
+        })
+    }
+
+    /// End any sleep, and return the channels to read or change.
+    #[inline]
+    fn awake(&mut self) -> &mut [AudioChannel; 4] {
+        if self.is_asleep() {
+            self.channels = self.settled();
+            self.span = 0;
+            self.quiet = 0;
+        }
+        &mut self.channels
+    }
+
+    /// The channels as they stand. While asleep, a playing channel's
+    /// `period_counter` is out of date. Everything else is right.
+    fn unsettled(&self) -> &[AudioChannel; 4] {
+        &self.channels
+    }
+
+    fn is_asleep(&self) -> bool {
+        self.span != 0
+    }
+
+    /// Whether these DMACON levels are the ones the channels already follow.
+    fn follows(&self, dmacon: u16) -> bool {
+        self.is_asleep() && self.dmacon == dmacon & DMA_AUDIO
+    }
+
+    /// Sleep through one colour clock, if there is one left to sleep through.
+    #[inline]
+    fn sleep_one(&mut self, dmacon: u16) -> bool {
+        if self.quiet == 0 || !self.follows(dmacon) {
+            return false;
+        }
+        self.quiet -= 1;
+        true
+    }
+
+    /// Colour clocks from now in which every channel only counts down.
+    ///
+    /// A period ends on the tick that takes its counter from one to zero, and
+    /// a manual stop is sampled on the one before.
+    fn quiet_ahead(&self) -> u32 {
+        let mut ahead = u32::MAX;
+        for channel in &self.channels {
+            if channel.interrupt_request_pending {
+                return 0;
+            }
+            if channel.state == AudioState::Playing {
+                ahead = ahead.min(channel.period_counter.saturating_sub(2));
+            }
+        }
+        ahead
+    }
+
+    /// Start a sleep, if there is anything to sleep through.
+    fn fall_asleep(&mut self, dmacon: u16, levels: u64) {
+        let ahead = self.quiet_ahead();
+        self.span = ahead;
+        self.quiet = ahead;
+        self.dmacon = dmacon & DMA_AUDIO;
+        self.levels = levels;
+    }
+}
+
+impl Serialize for AudioChannels {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.settled().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AudioChannels {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            channels: Deserialize::deserialize(deserializer)?,
+            ..Self::default()
+        })
+    }
+}
+
 /// Snapshot view of one audio channel's live output state. Returned
 /// from [`Paula8364::audio_state`] for debuggers/level meters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1074,7 +1190,7 @@ pub struct Paula8364 {
     disk_pll_phase: u16,
     disk_pll_variable_rate: bool,
 
-    audio: [AudioChannel; 4],
+    audio: AudioChannels,
     audio_controls: AudioControls,
 
     // ── Serial (UART) ─────────────────────────────────────────────
@@ -1148,7 +1264,7 @@ impl Paula8364 {
             disk_dma_wordsync_waiting: false,
             disk_pll_phase: 0,
             disk_pll_variable_rate: false,
-            audio: [AudioChannel::default(); 4],
+            audio: AudioChannels::default(),
             audio_controls: AudioControls::default(),
             serdat: 0,
             serper: 0,
@@ -1186,6 +1302,7 @@ impl Paula8364 {
 
     /// CPU write to ADKCON ($DFF09E). Same SET/CLEAR semantics.
     pub fn write_adkcon(&mut self, val: u16) {
+        self.audio.awake();
         Self::apply_set_clear(&mut self.adkcon, val);
     }
 
@@ -1269,7 +1386,7 @@ impl Paula8364 {
     // ─── Audio register access (typed) ────────────────────────────────
 
     pub fn write_audio(&mut self, ch: u8, field: AudioField, val: u16) {
-        let Some(channel) = self.audio.get_mut(ch as usize) else {
+        let Some(channel) = self.audio.awake().get_mut(ch as usize) else {
             return;
         };
         match field {
@@ -1295,7 +1412,7 @@ impl Paula8364 {
 
     #[must_use]
     pub fn read_audio(&self, ch: u8, field: AudioField) -> u16 {
-        let Some(channel) = self.audio.get(ch as usize) else {
+        let Some(channel) = self.audio.unsettled().get(ch as usize) else {
             return 0;
         };
         match field {
@@ -1311,10 +1428,11 @@ impl Paula8364 {
     /// Per-channel live-output snapshot for debuggers / level meters.
     #[must_use]
     pub fn audio_state(&self, ch: u8) -> Option<AudioChannelSnapshot> {
-        self.audio.get(ch as usize).map(|c| AudioChannelSnapshot {
-            period: c.per,
-            volume: c.vol,
-            sample: c.output_sample,
+        let channel = self.audio.unsettled().get(ch as usize)?;
+        Some(AudioChannelSnapshot {
+            period: channel.per,
+            volume: channel.vol,
+            sample: channel.output_sample,
         })
     }
 
@@ -1322,8 +1440,9 @@ impl Paula8364 {
     /// audio register, DMA pipeline, playback latch, and host mixer control.
     #[must_use]
     pub fn audio_diagnostic_snapshot(&self) -> PaulaAudioDiagnosticSnapshot {
+        let settled = self.audio.settled();
         let channels = std::array::from_fn(|index| {
-            let channel = &self.audio[index];
+            let channel = &settled[index];
             let state = match channel.state {
                 AudioState::Idle => PaulaAudioDmaState::Idle,
                 AudioState::WaitWord1 => PaulaAudioDmaState::WaitWord1,
@@ -1398,7 +1517,7 @@ impl Paula8364 {
     /// by Agnus at admission without reading chip RAM.
     #[must_use]
     pub fn audio_dma_request(&self, channel: u8) -> Option<(u32, bool)> {
-        let channel = self.audio.get(usize::from(channel))?;
+        let channel = self.audio.unsettled().get(usize::from(channel))?;
         if !channel.dma_active
             || channel.dma_requests_pending == 0
             || (channel.current_word.is_some() && channel.next_word.is_some())
@@ -1421,7 +1540,7 @@ impl Paula8364 {
     /// and that output phase. This method does not tick the engine.
     pub fn service_audio_dma_word(&mut self, channel: u8, address: u32, reload: bool, word: u16) {
         let index = usize::from(channel);
-        let Some(audio) = self.audio.get_mut(index) else {
+        let Some(audio) = self.audio.awake().get_mut(index) else {
             panic!("invalid admitted audio channel");
         };
         // Agnus has already committed this memory transfer. Its pointer
@@ -1457,7 +1576,11 @@ impl Paula8364 {
     /// Deliver audio IRQs requested during the preceding CCK. Board drivers
     /// call this before retiring DMA, then call `finish_audio_cck` at output.
     pub fn begin_audio_cck(&mut self) {
-        for (index, channel) in self.audio.iter_mut().enumerate() {
+        if self.audio.is_asleep() {
+            // It doesn't fall asleep with a request to deliver.
+            return;
+        }
+        for (index, channel) in self.audio.awake().iter_mut().enumerate() {
             if std::mem::take(&mut channel.interrupt_request_pending) {
                 self.intreq |= INT_AUD0 << index;
             }
@@ -1477,7 +1600,10 @@ impl Paula8364 {
     /// Boards call this when the register change takes effect, so a retained
     /// transfer observes the channel's current mode when its DAT word arrives.
     pub fn sync_audio_dma_control(&mut self, dmacon: u16) {
-        for (index, channel) in self.audio.iter_mut().enumerate() {
+        if self.audio.follows(dmacon) {
+            return;
+        }
+        for (index, channel) in self.audio.awake().iter_mut().enumerate() {
             let dma_enabled = (dmacon & DMA_MASTER) != 0 && (dmacon & DMA_AUD[index]) != 0;
             channel.sync_dma_enable(dma_enabled);
         }
@@ -1485,7 +1611,22 @@ impl Paula8364 {
 
     /// Synchronize DMA enable and clock output after this CCK's DMA retirement.
     /// Pair with exactly one `begin_audio_cck` on the existing board clock.
+    #[inline]
     pub fn finish_audio_cck<F>(
+        &mut self,
+        dmacon: u16,
+        audio_dma_slot: Option<u8>,
+        read_chip_byte: F,
+    ) where
+        F: FnMut(u32) -> u8,
+    {
+        if audio_dma_slot.is_none() && self.audio.sleep_one(dmacon) {
+            return;
+        }
+        self.finish_waking_audio_cck(dmacon, audio_dma_slot, read_chip_byte);
+    }
+
+    fn finish_waking_audio_cck<F>(
         &mut self,
         dmacon: u16,
         audio_dma_slot: Option<u8>,
@@ -1493,10 +1634,11 @@ impl Paula8364 {
     ) where
         F: FnMut(u32) -> u8,
     {
+        self.audio.awake();
         self.sync_audio_dma_control(dmacon);
 
         if let Some(ch_u8) = audio_dma_slot
-            && let Some(ch) = self.audio.get_mut(ch_u8 as usize)
+            && let Some(ch) = self.audio.awake().get_mut(ch_u8 as usize)
         {
             let index = usize::from(ch_u8);
             let request_next = self.adkcon & ADKCON_USE_PER[index] == 0
@@ -1517,8 +1659,8 @@ impl Paula8364 {
 
         // A source's attachment reaches the next channel before that
         // channel reloads on this same CCK (WinUAE/vAmiga event order).
-        for index in 0..self.audio.len() {
-            let channel = &mut self.audio[index];
+        for index in 0..4 {
+            let channel = &mut self.audio.awake()[index];
             // DMA startup waits and idle channels have no sample transitions.
             if channel.state != AudioState::Playing {
                 continue;
@@ -1542,7 +1684,7 @@ impl Paula8364 {
             );
             if let Some(ev) = event {
                 if self.audio_dma_request_on_event(index, ev) {
-                    let channel = &mut self.audio[index];
+                    let channel = &mut self.audio.awake()[index];
                     channel.queue_dma_request();
                     if channel.dma_active && channel.loop_interrupt_pending {
                         channel.loop_interrupt_pending = false;
@@ -1552,6 +1694,7 @@ impl Paula8364 {
                 self.apply_audio_modulation_event(index, ev);
             }
         }
+        self.audio.fall_asleep(dmacon, self.output_levels());
     }
 
     /// Mixed stereo output in `[-1.0, 1.0]`. OCS routing: ch 1+2 → L,
@@ -1562,7 +1705,7 @@ impl Paula8364 {
             if self.audio_channel_is_modulator(i) {
                 0.0
             } else {
-                self.audio_controls.channels[i].apply(self.audio[i].mix_sample())
+                self.audio_controls.channels[i].apply(self.audio.unsettled()[i].mix_sample())
             }
         };
         let master_gain = self.audio_controls.master_gain();
@@ -1579,8 +1722,11 @@ impl Paula8364 {
     #[must_use]
     #[inline]
     pub fn output_levels(&self) -> u64 {
+        if self.audio.is_asleep() {
+            return self.audio.levels;
+        }
         let mut levels = 0;
-        for channel in &self.audio {
+        for channel in self.audio.unsettled() {
             let level = u16::from(channel.output_sample as u8) << 8 | u16::from(channel.vol);
             levels = levels << 16 | u64::from(level);
         }
@@ -1609,7 +1755,8 @@ impl Paula8364 {
     }
 
     fn apply_audio_modulation_event(&mut self, source: usize, event: AudioOutputEvent) {
-        if source + 1 >= self.audio.len() {
+        let channels = self.audio.awake();
+        if source + 1 >= channels.len() {
             return;
         }
         let use_vol = (self.adkcon & ADKCON_USE_VOL[source]) != 0;
@@ -1617,13 +1764,13 @@ impl Paula8364 {
         // Attachment uses the current AUDxDAT holding latch, not the word
         // whose high/low byte is leaving the output buffer. Startup performs
         // pbufld1 too, so it delivers volume before the first timed transition.
-        let word = self.audio[source].dat;
+        let word = channels[source].dat;
         match event {
             AudioOutputEvent::HighByte(_) if use_vol => {
-                self.audio[source + 1].write_volume(word);
+                channels[source + 1].write_volume(word);
             }
             AudioOutputEvent::LowByte(_) if use_per => {
-                self.audio[source + 1].write_period(word);
+                channels[source + 1].write_period(word);
             }
             _ => {}
         }
@@ -2468,8 +2615,8 @@ mod tests {
             let random = step.wrapping_mul(0x9E37_79B9).rotate_left(11) ^ step;
             let channel = (random >> 28) as usize & 3;
             match random >> 26 & 3 {
-                0 => p.audio[channel].output_sample = random as i8,
-                1 => p.audio[channel].write_volume(random as u16),
+                0 => p.audio.awake()[channel].output_sample = random as i8,
+                1 => p.audio.awake()[channel].write_volume(random as u16),
                 // Attach or detach one channel's volume or period.
                 2 => p.write_adkcon((random as u16 & 0x8000) | 1 << (random >> 16 & 7)),
                 _ => {}
@@ -2481,10 +2628,112 @@ mod tests {
     }
 
     #[test]
+    fn a_chip_that_sleeps_matches_one_kept_awake() {
+        let bytes = |chip: &Paula8364| postcard::to_allocvec(chip).expect("Paula serializes");
+        let (mut slept, mut woken_early) = (0_u32, 0_u32);
+        for seed in 1..=24_u64 {
+            let mut state = seed;
+            let mut random = move |below: u32| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u32 % below
+            };
+            let mut sleepy = Paula8364::new();
+            let mut awake = Paula8364::new();
+            let mut dmacon = 0;
+            for cck in 0..30_000_u32 {
+                sleepy.begin_audio_cck();
+                awake.audio.awake();
+                awake.begin_audio_cck();
+
+                // Retire DMA between the two halves, as a board does.
+                let channel = random(4) as u8;
+                assert_eq!(
+                    sleepy.audio_dma_request(channel),
+                    awake.audio_dma_request(channel)
+                );
+                if let Some((address, reload)) = awake.audio_dma_request(channel)
+                    && random(8) == 0
+                {
+                    let word = random(0x1_0000) as u16;
+                    sleepy.service_audio_dma_word(channel, address, reload, word);
+                    awake.service_audio_dma_word(channel, address, reload, word);
+                }
+                if random(40) == 0 {
+                    let was_asleep = sleepy.audio.quiet > 0;
+                    let value = random(0x1_0000) as u16;
+                    match random(9) {
+                        0 => {
+                            // Short periods, their special cases and long ones.
+                            let period =
+                                [0, 1, 2, 3, value & 63, value & 1023, value][random(7) as usize];
+                            sleepy.write_audio(channel, AudioField::Per, period);
+                            awake.write_audio(channel, AudioField::Per, period);
+                        }
+                        1 => {
+                            sleepy.write_audio(channel, AudioField::Vol, value);
+                            awake.write_audio(channel, AudioField::Vol, value);
+                        }
+                        2 => {
+                            sleepy.write_audio(channel, AudioField::Dat, value);
+                            awake.write_audio(channel, AudioField::Dat, value);
+                        }
+                        3 => {
+                            sleepy.write_audio(channel, AudioField::Len, value & 7);
+                            awake.write_audio(channel, AudioField::Len, value & 7);
+                        }
+                        4 => {
+                            let attach = value & 0x8000 | 1 << random(8);
+                            sleepy.write_adkcon(attach);
+                            awake.write_adkcon(attach);
+                        }
+                        5 => {
+                            let request = value & 0x8000 | INT_AUD0 << channel;
+                            sleepy.write_intreq(request);
+                            awake.write_intreq(request);
+                        }
+                        6 | 7 => {
+                            dmacon ^= [DMA_MASTER, DMA_AUD[usize::from(channel)]]
+                                [usize::from(random(6) != 0)];
+                            if random(2) == 0 {
+                                sleepy.sync_audio_dma_control(dmacon);
+                                awake.sync_audio_dma_control(dmacon);
+                            }
+                        }
+                        // Carry on from a saved copy.
+                        _ => {
+                            sleepy =
+                                postcard::from_bytes(&bytes(&sleepy)).expect("Paula deserializes");
+                        }
+                    }
+                    woken_early += u32::from(was_asleep && !sleepy.audio.is_asleep());
+                }
+                sleepy.finish_audio_cck(dmacon, None, |_| 0);
+                awake.audio.awake();
+                awake.finish_audio_cck(dmacon, None, |_| 0);
+
+                slept += u32::from(sleepy.audio.quiet > 0);
+                assert_eq!(sleepy.intreq(), awake.intreq(), "seed {seed}, clock {cck}");
+                assert_eq!(sleepy.output_levels(), awake.output_levels());
+                if random(16) == 0 {
+                    assert_eq!(bytes(&sleepy), bytes(&awake), "seed {seed}, clock {cck}");
+                    assert_eq!(
+                        sleepy.audio_diagnostic_snapshot(),
+                        awake.audio_diagnostic_snapshot()
+                    );
+                }
+            }
+        }
+        assert!(slept > 100_000, "only slept through {slept} clocks");
+        assert!(woken_early > 1_000, "only woken early {woken_early} times");
+    }
+
+    #[test]
     fn host_audio_controls_mute_channel_output_only() {
         let mut p = Paula8364::new();
-        p.audio[0].output_sample = 127;
-        p.audio[0].vol = 64;
+        p.audio.awake()[0].output_sample = 127;
+        p.audio.awake()[0].vol = 64;
 
         let (left, right) = p.mix_audio_stereo();
         assert_eq!(left, 0.0);
@@ -2494,8 +2743,8 @@ mod tests {
         let (muted_left, muted_right) = p.mix_audio_stereo();
         assert_eq!(muted_left, 0.0);
         assert_eq!(muted_right, 0.0);
-        assert_eq!(p.audio[0].output_sample, 127);
-        assert_eq!(p.audio[0].vol, 64);
+        assert_eq!(p.audio.awake()[0].output_sample, 127);
+        assert_eq!(p.audio.awake()[0].vol, 64);
     }
 
     #[test]
