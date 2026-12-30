@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.5...emu198x-commodore-paula-8364-v0.8.0) - 2026-12-30
+
+### Added
+
+- [**breaking**] charge and discharge the paddle pins as the hardware does
+
+### Fixed
+
+- start an empty port's pins with no charge
+
 ## [0.7.5](https://github.com/emu198x/commodore-paula-8364/compare/emu198x-commodore-paula-8364-v0.7.4...emu198x-commodore-paula-8364-v0.7.5) - 2026-12-26
 
 ### Performance
