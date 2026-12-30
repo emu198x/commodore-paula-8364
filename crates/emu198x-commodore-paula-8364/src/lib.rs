@@ -109,6 +109,8 @@ pub mod bits {
     pub const POTGOR_BTN_PORT0_RIGHT: u16 = POTGO_DATRX; // bit 10
     pub const POTGOR_BTN_PORT1_MIDDLE: u16 = POTGO_DATLY; // bit 12
     pub const POTGOR_BTN_PORT1_RIGHT: u16 = POTGO_DATRY; // bit 14
+    /// Lines START discharges the input pins for.
+    pub const POT_DISCHARGE_LINES: u8 = 8;
     /// DAT bit mask for all four pot pins in POTGOR.
     pub const POTGOR_DAT_ALL: u16 = POTGO_DATRY | POTGO_DATLY | POTGO_DATRX | POTGO_DATLX;
 
@@ -1022,6 +1024,30 @@ pub struct PaulaSerialDiagnosticSnapshot {
     pub receive_overrun: bool,
 }
 
+/// Charge on the four pot pins' capacitors.
+///
+/// It sits outside [`Paula8364`]'s own serialised form, which predates it, so
+/// a saved state has to carry it alongside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PotCharge {
+    /// `POTGO_DAT*` bits of the pins that read high.
+    charged: u16,
+    /// `POTGO_DAT*` bits of the pins a controller pulls up.
+    pull_ups: u16,
+    /// Lines left of the discharge that START begins.
+    discharge_lines: u8,
+}
+
+impl Default for PotCharge {
+    fn default() -> Self {
+        Self {
+            charged: POTGOR_DAT_ALL,
+            pull_ups: POTGOR_DAT_ALL,
+            discharge_lines: 0,
+        }
+    }
+}
+
 /// Side-effect-free snapshot of Paula's implemented pot-port state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaulaPotDiagnosticSnapshot {
@@ -1029,7 +1055,7 @@ pub struct PaulaPotDiagnosticSnapshot {
     pub potgo: u16,
     /// Raw externally supplied levels for the four pot pins.
     pub raw_pin_levels: u16,
-    /// Composite POTGOR value derived from direction, output, and raw pin state.
+    /// POTGOR as the CPU reads it: the levels of the four pins.
     pub potgor: u16,
     /// Port 0 proportional-input counter.
     pub pot0dat: u16,
@@ -1212,16 +1238,16 @@ pub struct Paula8364 {
     /// Last POTGO write. Mostly stored for readback; the start bit is
     /// a strobe and does not latch into the register.
     potgo: u16,
-    /// Live level on the four pot pins (port 0 X/Y and port 1 X/Y).
-    /// Defaults to all-high; future peripheral code updates via
-    /// `set_pot_pin_level`.
+    /// Which of the four pot pins (port 0 X/Y and port 1 X/Y) nothing
+    /// outside holds low. A pressed button clears its bit.
     pot_pin_levels: u16,
-    /// Per-port proportional-input counter. In real hardware these
-    /// rise from 0 to the time taken for the pot RC network to charge;
-    /// software reads them after starting a charge cycle (via
-    /// `POTGO.START`) to decide the paddle position.
+    /// Per-port proportional-input counters, X in the low byte and Y in the
+    /// high. Each counts lines while its pin is low, so after START it holds
+    /// the time the pin took to charge.
     pot0dat: u16,
     pot1dat: u16,
+    #[serde(skip)]
+    pot_charge: PotCharge,
 
     // Diagnostic logs — not part of the chip's behavioural contract.
     intena_write_log: VecDeque<u16>,
@@ -1275,6 +1301,7 @@ impl Paula8364 {
             pot_pin_levels: POTGOR_DAT_ALL,
             pot0dat: 0,
             pot1dat: 0,
+            pot_charge: PotCharge::default(),
             intena_write_log: VecDeque::new(),
             intreq_write_log: VecDeque::new(),
             disk_write_dma_log: Vec::new(),
@@ -2300,49 +2327,110 @@ impl Paula8364 {
 
     // ─── POTGO / POTxDAT ──────────────────────────────────────────────
 
-    /// CPU write to POTGO (\$034). The START bit is a strobe; we zero
-    /// the pot counters as a real charge cycle would.
+    /// CPU write to POTGO (\$034).
+    ///
+    /// An output takes its DAT bit at once. An input keeps the charge it had.
+    /// START zeroes the counters and discharges the inputs.
     pub fn write_potgo(&mut self, val: u16) {
         self.potgo = val & !POTGO_START;
         if val & POTGO_START != 0 {
             self.pot0dat = 0;
             self.pot1dat = 0;
+            self.pot_charge.discharge_lines = POT_DISCHARGE_LINES;
+        }
+        self.settle_pot_pins();
+    }
+
+    /// `POTGO_DAT*` bits of the pins POTGO drives. Each OUT bit is one above
+    /// its DAT bit.
+    fn pot_outputs(&self) -> u16 {
+        (self.potgo >> 1) & POTGOR_DAT_ALL
+    }
+
+    /// Bring every pin to the level its drivers give it. A switch to ground
+    /// beats an output (#63), an output beats a pull-up, and a pin with none
+    /// of them keeps its charge.
+    fn settle_pot_pins(&mut self) {
+        let outputs = self.pot_outputs();
+        let charge = &mut self.pot_charge;
+        if charge.discharge_lines == 0 {
+            charge.charged |= charge.pull_ups;
+        } else {
+            charge.charged = 0;
+        }
+        charge.charged = (charge.charged & !outputs) | (self.potgo & outputs);
+        charge.charged &= self.pot_pin_levels;
+    }
+
+    /// Finish a raster line: a counter counts it if its pin is low.
+    ///
+    /// For the first eight lines after START the inputs discharge, and their
+    /// counters start again from zero when that ends. Photographs of an A500
+    /// running vAmigaTS `pot0dat4` show line `$C0` reading `$B8`, eight less.
+    pub fn end_pot_line(&mut self) {
+        for (index, pin) in [POTGO_DATLX, POTGO_DATRX, POTGO_DATLY, POTGO_DATRY]
+            .into_iter()
+            .enumerate()
+        {
+            if self.pot_charge.charged & pin == 0 {
+                let shift = (index % 2) * 8;
+                let data = self.pot_data_mut(index / 2);
+                let count = ((*data >> shift) as u8).wrapping_add(1);
+                *data = (*data & !(0xFF << shift)) | (u16::from(count) << shift);
+            }
+        }
+        if self.pot_charge.discharge_lines != 0 {
+            self.pot_charge.discharge_lines -= 1;
+            if self.pot_charge.discharge_lines == 0 {
+                let outputs = self.pot_outputs();
+                for (index, pin) in [POTGO_DATLX, POTGO_DATRX, POTGO_DATLY, POTGO_DATRY]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if outputs & pin == 0 {
+                        *self.pot_data_mut(index / 2) &= !(0xFF << ((index % 2) * 8));
+                    }
+                }
+                self.settle_pot_pins();
+            }
         }
     }
 
-    /// Side-effect-free POTGOR (\$016) read — returns the OUT bits
-    /// as last written plus the live DAT pin levels (button state or
-    /// driven-output value, depending on direction).
+    fn pot_data_mut(&mut self, port: usize) -> &mut u16 {
+        if port == 0 {
+            &mut self.pot0dat
+        } else {
+            &mut self.pot1dat
+        }
+    }
+
+    /// Side-effect-free POTGOR (\$016) read: the levels of the four pins. The
+    /// direction bits read back as zero (vAmigaTS `potgo4` and `potgo8`).
     #[must_use]
     pub fn peek_potgor(&self) -> u16 {
-        let out_bits = self.potgo & (POTGO_OUTRY | POTGO_OUTLY | POTGO_OUTRX | POTGO_OUTLX);
-        // For each DAT bit: if the pin is configured as output, report
-        // the latched POTGO data; if input, report the live pin level.
-        let mut dat = 0u16;
-        for (out_mask, dat_mask) in [
-            (POTGO_OUTRY, POTGO_DATRY),
-            (POTGO_OUTLY, POTGO_DATLY),
-            (POTGO_OUTRX, POTGO_DATRX),
-            (POTGO_OUTLX, POTGO_DATLX),
-        ] {
-            let pin = if self.potgo & out_mask != 0 {
-                // Output mode: the pin is driven by POTGO, but the mouse
-                // right/middle button is a switch to ground that pulls the
-                // line low whenever it is held — it wins over the driver.
-                // The OS exploits exactly this to read the digital buttons:
-                // it drives the pins high (OUTxx=1, DATxx=1) and then reads
-                // POTGOR to see the button pull a line low. Wired-AND the
-                // driven value with the injected external level so a held
-                // button still reads low. Without this AND, Intuition never
-                // sees the right (menu) button while the OS has the pins in
-                // output mode. (#63)
-                self.potgo & dat_mask & self.pot_pin_levels
-            } else {
-                self.pot_pin_levels & dat_mask
-            };
-            dat |= pin;
-        }
-        out_bits | dat
+        // The charge alone settles this, except in a chip deserialised
+        // without it.
+        self.pot_charge.charged & self.pot_pin_levels & (self.potgo | !self.pot_outputs())
+    }
+
+    /// Choose which pins the attached controllers pull up, as `POTGO_DAT*`
+    /// bits. A Commodore mouse pulls up both of its port's pins; an empty
+    /// port pulls up neither.
+    pub fn set_pot_pull_ups(&mut self, pins: u16) {
+        self.pot_charge.pull_ups = pins & POTGOR_DAT_ALL;
+        self.settle_pot_pins();
+    }
+
+    /// The capacitor state a saved machine keeps beside this chip.
+    #[must_use]
+    pub fn pot_charge(&self) -> PotCharge {
+        self.pot_charge
+    }
+
+    /// Restore it, after the chip itself.
+    pub fn restore_pot_charge(&mut self, charge: PotCharge) {
+        self.pot_charge = charge;
+        self.settle_pot_pins();
     }
 
     #[must_use]
@@ -2381,6 +2469,7 @@ impl Paula8364 {
         } else {
             self.pot_pin_levels &= !mask;
         }
+        self.settle_pot_pins();
     }
 
     /// Inject pot-counter values (for tests and future paddle / light
@@ -2559,6 +2648,109 @@ mod tests {
             0,
             "held right button reads low in input mode"
         );
+    }
+
+    /// Kickstart drives port 0's pins high. Nothing is plugged in after that,
+    /// as in the vAmigaTS photographs of an A500.
+    fn paula_with_empty_ports() -> Paula8364 {
+        let mut paula = Paula8364::new();
+        paula.set_pot_pull_ups(0);
+        paula.write_potgo(0xFF00 & !POTGOR_DAT_ALL);
+        paula.write_potgo(0x0F00);
+        paula
+    }
+
+    fn potgor_after(potgo: u16) -> u16 {
+        let mut paula = paula_with_empty_ports();
+        paula.write_potgo(potgo);
+        paula.peek_potgor()
+    }
+
+    #[test]
+    fn potgor_matches_the_a500_photographs() {
+        assert_eq!(paula_with_empty_ports().peek_potgor(), 0x0500, "potgo0");
+        for (test, potgo, potgor) in [
+            (1, 0x0001, 0),
+            (2, 0x5501, 0),
+            (3, 0xAA01, 0),
+            (4, 0xFF01, 0x5500),
+            (5, 0x0000, 0x0500),
+            (6, 0x5500, 0x0500),
+            (7, 0xAA00, 0),
+            (8, 0xFF00, 0x5500),
+        ] {
+            assert_eq!(potgor_after(potgo), potgor, "potgo{test}");
+        }
+    }
+
+    #[test]
+    fn pot_counters_match_the_a500_photographs() {
+        let mut paula = paula_with_empty_ports();
+        paula.write_potgo(POTGO_START);
+        for line in 1..=0xC0 {
+            paula.end_pot_line();
+            match line {
+                4 => assert_eq!(paula.pot0dat(), 0x0404, "pot0dat3"),
+                0xB1 => assert_eq!(paula.pot0dat(), 0xA9A9, "pot0dat6"),
+                0xC0 => assert_eq!(paula.pot0dat(), 0xB8B8, "pot0dat4"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn driving_the_pins_high_stops_the_counters() {
+        let mut paula = paula_with_empty_ports();
+        paula.write_potgo(POTGO_START);
+        for line in 0..0xC0 {
+            if line == 0x28 {
+                paula.write_potgo(0xFF00);
+            }
+            paula.end_pot_line();
+        }
+        assert_eq!(paula.pot0dat(), 0x2020, "stop2");
+    }
+
+    #[test]
+    fn a_pin_driven_low_counts_without_stopping() {
+        let mut paula = paula_with_empty_ports();
+        paula.write_potgo(POTGO_OUTRX);
+        for _ in 0..300 {
+            paula.end_pot_line();
+        }
+        assert_eq!(paula.pot0dat(), (300 % 256) << 8, "potout1");
+    }
+
+    /// Programs read the right button without driving the pin, and rely on
+    /// the mouse to pull it up again.
+    #[test]
+    fn a_mouse_pulls_its_released_button_lines_up() {
+        let mut paula = Paula8364::new();
+        paula.set_pot_pull_ups(POTGOR_BTN_PORT0_RIGHT | POTGOR_BTN_PORT0_MIDDLE);
+        paula.write_potgo(0);
+        paula.set_pot_pin_level(POTGOR_BTN_PORT0_RIGHT, false);
+        assert_eq!(paula.peek_potgor() & POTGOR_BTN_PORT0_RIGHT, 0);
+        paula.set_pot_pin_level(POTGOR_BTN_PORT0_RIGHT, true);
+        assert_ne!(paula.peek_potgor() & POTGOR_BTN_PORT0_RIGHT, 0);
+        paula.write_potgo(POTGO_START);
+        assert_eq!(paula.peek_potgor() & POTGOR_BTN_PORT0_RIGHT, 0);
+        for _ in 0..POT_DISCHARGE_LINES {
+            paula.end_pot_line();
+        }
+        assert_ne!(paula.peek_potgor() & POTGOR_BTN_PORT0_RIGHT, 0);
+        paula.end_pot_line();
+        assert_eq!(paula.pot0dat(), 0, "the pins charge at once");
+    }
+
+    #[test]
+    fn a_state_saved_without_the_charge_keeps_a_held_button() {
+        let mut paula = Paula8364::new();
+        paula.set_pot_pin_level(POTGOR_BTN_PORT0_RIGHT, false);
+        let bytes = postcard::to_allocvec(&paula).expect("save");
+        let mut restored: Paula8364 = postcard::from_bytes(&bytes).expect("restore");
+        assert_eq!(restored.peek_potgor(), paula.peek_potgor());
+        restored.restore_pot_charge(paula.pot_charge());
+        assert_eq!(restored.pot_charge(), paula.pot_charge());
     }
 
     #[test]

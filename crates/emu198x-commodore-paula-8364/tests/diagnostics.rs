@@ -146,10 +146,7 @@ fn serial_and_pot_diagnostic_snapshots_preserve_read_latches() {
 
     assert_eq!(pot.potgo, POTGO_OUTRX | POTGO_DATRX | POTGO_OUTLX);
     assert_eq!(pot.raw_pin_levels, POTGOR_DAT_ALL & !POTGO_DATRX);
-    assert_eq!(
-        pot.potgor,
-        POTGO_OUTRX | POTGO_OUTLX | POTGO_DATRY | POTGO_DATLY
-    );
+    assert_eq!(pot.potgor, POTGO_DATRY | POTGO_DATLY);
     assert_eq!(pot.pot0dat, 0x0123);
     assert_eq!(pot.pot1dat, 0x02AB);
     assert_eq!(
