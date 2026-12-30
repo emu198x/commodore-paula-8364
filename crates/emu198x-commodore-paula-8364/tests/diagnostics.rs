@@ -123,7 +123,7 @@ fn serial_and_pot_diagnostic_snapshots_preserve_read_latches() {
 
     assert_eq!(serial.serdat, 0x0141);
     assert_eq!(serial.serper, SERPER_LONG | 0x01FB);
-    assert_eq!(serial.receive_data, 0x22);
+    assert_eq!(serial.receive_data, 0x0122);
     assert!(serial.receive_full);
     assert!(serial.receive_overrun);
     assert_eq!(

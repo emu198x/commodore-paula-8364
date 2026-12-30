@@ -20,7 +20,7 @@ program that only wants audio need not drive the disk side.
 - **Audio:** four DMA-driven channels, manual (non-DMA) playback, and ADKCON
   volume and period modulation.
 - **Disk:** disk DMA and the MFM front end, including sync detection.
-- **Serial:** a byte-level UART.
+- **Serial:** a UART clocked bit by bit from `SERPER`, with TXD and RXD pins.
 - **Controller ports:** POTGO, POTGOR and the POT data registers.
 
 The crate knows nothing about the rest of the machine. The caller supplies

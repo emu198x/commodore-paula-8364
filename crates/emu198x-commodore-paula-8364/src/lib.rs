@@ -11,13 +11,15 @@
 //!      MFM byte-pacing (slow/fast via ADKCON) and an IPF variable-
 //!      rate PLL.
 //!
-//! Paula does **not** own the disk-DMA pointer (DSKPT — that's Agnus),
-//! nor serial/POTGO (historically in the Amiga machine crate; due to
-//! be folded in alongside the floppy port — flagged in the Paula
-//! Phase 1 gap-list doc).
+//! It also owns the serial port ([`SerialPort`]) and the POT pins.
+//!
+//! Paula does **not** own the disk-DMA pointer (DSKPT — that's Agnus).
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+
+mod serial;
+pub use serial::SerialPort;
 
 // ─────────────────────────────────────────────────────────────────────
 // Public named-bit constants (HRM Appendix A)
@@ -74,10 +76,14 @@ pub mod bits {
     pub const SERDATR_RBF: u16 = 0x4000; // receive buffer full
     pub const SERDATR_TBE: u16 = 0x2000; // transmit buffer empty
     pub const SERDATR_TSRE: u16 = 0x1000; // transmit shift register empty
+    pub const SERDATR_RXD: u16 = 0x0800; // live level of the RXD pin
     pub const SERDATR_DATA_MASK: u16 = 0x00FF;
+    /// The received word: data bits with the stop bit above them.
+    pub const SERDATR_WORD_MASK: u16 = 0x03FF;
 
     // SERPER ($032 write) — 8-bit vs 9-bit selector + baud divisor.
     pub const SERPER_LONG: u16 = 0x8000; // 1 = 9 data bits, 0 = 8
+    pub const SERPER_RATE: u16 = 0x7FFF; // a bit lasts this + 1 colour clocks
 
     // POTGO / POTGOR pin fields (HRM §6 Controller I/O).
     //
@@ -1228,19 +1234,16 @@ pub struct Paula8364 {
     audio_controls: AudioControls,
 
     // ── Serial (UART) ─────────────────────────────────────────────
-    // Per HRM §6. Paula owns a byte-level UART with programmable baud
-    // and 8- or 9-bit data. For now we model the register surface and
-    // the two IRQs (TBE transmit-buffer-empty, RBF receive-buffer-full)
-    // without per-bit timing: writes to SERDAT raise INT_TBE on the
-    // next IPL sample, and `receive_serial_byte` queues one byte for
-    // the CPU to read via SERDATR.
+    /// Last SERDAT write, for diagnostics.
     serdat: u16,
     serper: u16,
-    /// Latest received byte (nine-bit in LONG mode — we only model the
-    /// low 8 bits; bit 8 is stored but not exercised).
+    /// Latest received word, stop bit included.
     serial_rx_byte: u16,
+    /// Unused since RBF became INTREQ's bit. Saved states still hold it.
     serial_rx_full: bool,
     serial_rx_overrun: bool,
+    #[serde(skip)]
+    serial: SerialPort,
 
     // ── POTGO / POTxDAT ────────────────────────────────────────────
     /// Last POTGO write. Mostly stored for readback; the start bit is
@@ -1305,6 +1308,7 @@ impl Paula8364 {
             serial_rx_byte: 0,
             serial_rx_full: false,
             serial_rx_overrun: false,
+            serial: SerialPort::default(),
             potgo: 0,
             pot_pin_levels: POTGOR_DAT_ALL,
             pot0dat: 0,
@@ -1333,6 +1337,9 @@ impl Paula8364 {
     pub fn write_intreq(&mut self, val: u16) {
         Self::push_log(&mut self.intreq_write_log, val);
         Self::apply_set_clear(&mut self.intreq, val);
+        if self.intreq & INT_RBF == 0 {
+            self.serial_rx_overrun = false;
+        }
     }
 
     /// CPU write to ADKCON ($DFF09E). Same SET/CLEAR semantics.
@@ -2258,18 +2265,58 @@ impl Paula8364 {
 
     // ─── Serial UART ──────────────────────────────────────────────────
 
-    /// CPU write to SERDAT (\$030). Starts the transmitter; we model
-    /// completion as instantaneous at the chip level — INT_TBE is
-    /// raised immediately so any driver using "write byte, wait for
-    /// TBE IRQ" progresses. SERDATR.TBE + TSRE stay set throughout.
+    /// CPU or Copper write to SERDAT (\$030). The word waits in the holding
+    /// register until the shift register is free, then TBE is requested.
+    /// Writing zero sends nothing.
     pub fn write_serdat(&mut self, val: u16) {
         self.serdat = val;
-        self.raise(IntSource::Tbe);
+        self.serial.write(val);
     }
 
-    /// CPU write to SERPER (\$032). Baud-rate divisor + LONG flag.
+    /// CPU write to SERPER (\$032). Bit rate + LONG flag. The bit being sent
+    /// keeps the rate it started with.
     pub fn write_serper(&mut self, val: u16) {
         self.serper = val;
+    }
+
+    /// Run the serial port for one colour clock.
+    #[inline]
+    pub fn tick_serial_cck(&mut self) {
+        let data_bits = if self.serper & SERPER_LONG != 0 { 9 } else { 8 };
+        let events = self.serial.tick(self.serial_bit_cck(), data_bits);
+        if events.transmit_buffer_empty {
+            self.raise(IntSource::Tbe);
+        }
+        if let Some(word) = events.received {
+            self.latch_serial_word(word);
+        }
+    }
+
+    /// Colour clocks one bit lasts, in either direction.
+    const fn serial_bit_cck(&self) -> u16 {
+        (self.serper & SERPER_RATE) + 1
+    }
+
+    /// The level on the TXD pin. An idle line is high; UARTBRK forces it low.
+    #[must_use]
+    pub const fn serial_txd(&self) -> bool {
+        self.serial.txd() && self.adkcon & ADKCON_UARTBRK == 0
+    }
+
+    /// Drive the RXD pin.
+    pub fn set_serial_rxd(&mut self, high: bool) {
+        self.serial.set_rxd(high, self.serial_bit_cck());
+    }
+
+    /// The words in flight and the pin levels. A saved state carries this
+    /// alongside Paula's own form.
+    #[must_use]
+    pub const fn serial_port(&self) -> SerialPort {
+        self.serial
+    }
+
+    pub fn restore_serial_port(&mut self, port: SerialPort) {
+        self.serial = port;
     }
 
     #[must_use]
@@ -2281,33 +2328,37 @@ impl Paula8364 {
         self.serper
     }
 
-    /// Read SERDATR (\$018) with its HRM side effects: RBF + OVRUN
-    /// clear on a successful read. Returns the composite status word
-    /// with data bits in the low byte.
-    pub fn read_serdatr(&mut self) -> u16 {
-        let value = self.peek_serdatr();
-        self.serial_rx_full = false;
-        self.serial_rx_overrun = false;
-        value
-    }
-
-    /// Side-effect-free SERDATR view.
+    /// Read SERDATR (\$018). Reading changes nothing: RBF is INTREQ's bit, so
+    /// software clears it, and OVRUN with it, by writing INTREQ.
     #[must_use]
-    pub fn peek_serdatr(&self) -> u16 {
-        let mut v = self.serial_rx_byte & SERDATR_DATA_MASK;
+    pub fn read_serdatr(&self) -> u16 {
+        let mut v = self.serial_rx_byte & SERDATR_WORD_MASK;
         if self.serial_rx_overrun {
             v |= SERDATR_OVRUN;
         }
-        if self.serial_rx_full {
+        if self.intreq & INT_RBF != 0 {
             v |= SERDATR_RBF;
         }
-        // Transmitter is modelled as always idle after a write.
-        v | SERDATR_TBE | SERDATR_TSRE
+        if self.serial.holding_empty() {
+            v |= SERDATR_TBE;
+        }
+        if self.serial.shift_empty() {
+            v |= SERDATR_TSRE;
+        }
+        if self.serial.rxd() {
+            v |= SERDATR_RXD;
+        }
+        v
+    }
+
+    /// SERDATR for debuggers. The same as [`Self::read_serdatr`].
+    #[must_use]
+    pub fn peek_serdatr(&self) -> u16 {
+        self.read_serdatr()
     }
 
     /// Return a side-effect-free diagnostic snapshot of the UART registers and
-    /// receive latches. Unlike [`Self::read_serdatr`], this does not clear RBF
-    /// or the overrun latch.
+    /// receive latches.
     #[must_use]
     pub fn serial_diagnostic_snapshot(&self) -> PaulaSerialDiagnosticSnapshot {
         PaulaSerialDiagnosticSnapshot {
@@ -2315,21 +2366,21 @@ impl Paula8364 {
             serper: self.serper,
             serdatr: self.peek_serdatr(),
             receive_data: self.serial_rx_byte,
-            receive_full: self.serial_rx_full,
+            receive_full: self.intreq & INT_RBF != 0,
             receive_overrun: self.serial_rx_overrun,
         }
     }
 
-    /// Inject an incoming serial byte — the hook a future serial
-    /// peripheral (modem, MIDI, null-modem pair, etc.) calls on each
-    /// received byte. Raises INT_RBF and sets OVRUN if RBF was still
-    /// pending from a previous unread byte.
+    /// Hand Paula a whole received byte, bypassing the RXD pin and its timing.
     pub fn receive_serial(&mut self, byte: u8) {
-        if self.serial_rx_full {
-            self.serial_rx_overrun = true;
-        }
-        self.serial_rx_byte = u16::from(byte);
-        self.serial_rx_full = true;
+        self.latch_serial_word(0x0100 | u16::from(byte));
+    }
+
+    /// Latch a received word. OVRUN marks one that arrived before software
+    /// cleared the request for the last.
+    fn latch_serial_word(&mut self, word: u16) {
+        self.serial_rx_overrun = self.intreq & INT_RBF != 0;
+        self.serial_rx_byte = word;
         self.raise(IntSource::Rbf);
     }
 
