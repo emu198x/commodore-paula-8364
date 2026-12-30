@@ -1038,6 +1038,14 @@ pub struct PotCharge {
     discharge_lines: u8,
 }
 
+impl PotCharge {
+    /// `POTGO_DAT*` bits of the pins a controller pulls up.
+    #[must_use]
+    pub const fn pull_ups(self) -> u16 {
+        self.pull_ups
+    }
+}
+
 impl Default for PotCharge {
     fn default() -> Self {
         Self {
@@ -2415,8 +2423,10 @@ impl Paula8364 {
 
     /// Choose which pins the attached controllers pull up, as `POTGO_DAT*`
     /// bits. A Commodore mouse pulls up both of its port's pins; an empty
-    /// port pulls up neither.
+    /// port pulls up neither, and its pins start with no charge.
     pub fn set_pot_pull_ups(&mut self, pins: u16) {
+        let unplugged = self.pot_charge.pull_ups & !pins;
+        self.pot_charge.charged &= !unplugged;
         self.pot_charge.pull_ups = pins & POTGOR_DAT_ALL;
         self.settle_pot_pins();
     }
@@ -2655,7 +2665,6 @@ mod tests {
     fn paula_with_empty_ports() -> Paula8364 {
         let mut paula = Paula8364::new();
         paula.set_pot_pull_ups(0);
-        paula.write_potgo(0xFF00 & !POTGOR_DAT_ALL);
         paula.write_potgo(0x0F00);
         paula
     }
