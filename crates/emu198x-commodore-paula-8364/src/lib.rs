@@ -702,12 +702,16 @@ impl AudioChannel {
             }
             AudioState::Playing => {
                 // Steady state: top the 2-deep buffer up as it drains.
-                // Latch completion when the last word arrives, not when the
-                // following fetch reloads the pointer. HRM pp.164–166 and
-                // WinUAE/vAmiga select the IRQ as that last word starts.
-                // Keep pointer reload independent of the held condition.
                 self.push_dma_word(word);
-                self.loop_interrupt_pending |= last_word;
+                if last_word {
+                    // Load the next block now, not at its first fetch. The
+                    // interrupt goes out as this word starts to play, and a
+                    // handler may then write AUDxLC and AUDxLEN for the block
+                    // after next (HRM ch. 5, "Joining Tones" and fig. 5-8).
+                    self.ptr = self.lc & 0x00FF_FFFE;
+                    self.words_remaining = self.programmed_length_words();
+                    self.loop_interrupt_pending = true;
+                }
                 false
             }
             AudioState::Idle => false,
@@ -1557,6 +1561,10 @@ impl Paula8364 {
     /// the word arrives this CCK (the slot grant *is* the bus latency).
     /// Current request's memory address and length-reload decision, sampled
     /// by Agnus at admission without reading chip RAM.
+    ///
+    /// A block's last word already loads the next block's address and length,
+    /// so the reload flag is set only after a one-word block that follows DMA
+    /// start. Pass both values to [`Self::service_audio_dma_word`] unchanged.
     #[must_use]
     pub fn audio_dma_request(&self, channel: u8) -> Option<(u32, bool)> {
         let channel = self.audio.unsettled().get(usize::from(channel))?;

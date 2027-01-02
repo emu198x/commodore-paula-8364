@@ -479,3 +479,109 @@ fn reset_clears_all_audio_registers_and_irq() {
     assert_eq!(p.read_audio(0, AudioField::Per), AUDIO_MIN_PERIOD_CCK);
     assert_eq!(p.intreq(), 0);
 }
+
+/// When a player rewrites AUDxLC and AUDxLEN, relative to block A's last word.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rewrite {
+    BeforeLastWord,
+    BeforeInterrupt,
+    AfterInterrupt,
+}
+
+/// Addresses fetched when a three-word block at 0x1000 is followed by a
+/// two-word block at 0x2000. Slots come well after each request, which leaves
+/// room to write between an interrupt and the fetch that follows it.
+fn fetches_around_rewrite(rewrite: Rewrite, retained: bool, count: usize) -> Vec<u32> {
+    const SLOT_DELAY: u32 = 8;
+    let dma = DMA_MASTER | DMA_AUD0;
+    let mut p = Paula8364::new();
+    p.write_audio(0, AudioField::LcLo, 0x1000);
+    p.write_audio(0, AudioField::Len, 3);
+    p.write_audio(0, AudioField::Per, 16);
+
+    let mut fetched = Vec::new();
+    let mut waited = 0;
+    let mut rewritten = false;
+    for _ in 0..2_000 {
+        p.begin_audio_cck();
+        let interrupt = p.intreq() & INT_AUD0 != 0;
+        p.write_intreq(INT_AUD0);
+        // The dummy word comes first, so block A's last word is the fourth.
+        let due = match rewrite {
+            Rewrite::BeforeLastWord => fetched.len() == 3,
+            Rewrite::BeforeInterrupt => fetched.len() == 4,
+            Rewrite::AfterInterrupt => fetched.len() == 4 && interrupt,
+        };
+        if due && !rewritten {
+            p.write_audio(0, AudioField::LcLo, 0x2000);
+            p.write_audio(0, AudioField::Len, 2);
+            rewritten = true;
+        }
+
+        let mut slot = None;
+        if let Some((address, reload)) = p.audio_dma_request(0) {
+            waited += 1;
+            if waited == SLOT_DELAY {
+                waited = 0;
+                fetched.push(address);
+                if retained {
+                    p.service_audio_dma_word(0, address, reload, 0);
+                } else {
+                    slot = Some(0);
+                }
+            }
+        }
+        p.finish_audio_cck(dma, slot, |address| {
+            assert_eq!(Some(&(address & !1)), fetched.last());
+            0
+        });
+        if fetched.len() == count {
+            break;
+        }
+    }
+    assert!(rewritten, "the rewrite point must be reached");
+    fetched
+}
+
+// Commodore-Amiga, *Amiga Hardware Reference Manual*, 3rd ed. (Addison-Wesley,
+// 1991), chapter 5. Figure 5-8 reloads the length counter as the block's last
+// word arrives (`lencntrld` if `lenfin & AUDxON & AUDxDAT`). "Joining Tones"
+// says the interrupt follows once both registers have been read, so that a
+// player can then write them for the next block.
+
+#[test]
+fn a_rewrite_after_the_last_word_arrives_waits_for_the_block_after_next() {
+    let expected = [
+        0x1000, // dummy
+        0x1000, 0x1002, 0x1004, // block A
+        0x1000, 0x1002, 0x1004, // already loaded when the rewrite came
+        0x2000, 0x2002, // block B
+        0x2000,
+    ];
+    for rewrite in [Rewrite::BeforeInterrupt, Rewrite::AfterInterrupt] {
+        for retained in [false, true] {
+            assert_eq!(
+                fetches_around_rewrite(rewrite, retained, expected.len()),
+                expected,
+                "{rewrite:?}, retained={retained}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rewrite_before_the_last_word_arrives_sets_the_next_block() {
+    let expected = [
+        0x1000, // dummy
+        0x1000, 0x1002, 0x1004, // block A
+        0x2000, 0x2002, // block B
+        0x2000,
+    ];
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::BeforeLastWord, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
+    }
+}
