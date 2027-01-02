@@ -708,6 +708,8 @@ impl AudioChannel {
                     // interrupt goes out as this word starts to play, and a
                     // handler may then write AUDxLC and AUDxLEN for the block
                     // after next (HRM ch. 5, "Joining Tones" and fig. 5-8).
+                    // The figure times only the length. Agnus reloads the
+                    // pointer; the exact clock is unconfirmed on hardware.
                     self.ptr = self.lc & 0x00FF_FFFE;
                     self.words_remaining = self.programmed_length_words();
                     self.loop_interrupt_pending = true;
@@ -1562,9 +1564,11 @@ impl Paula8364 {
     /// Current request's memory address and length-reload decision, sampled
     /// by Agnus at admission without reading chip RAM.
     ///
-    /// A block's last word already loads the next block's address and length,
-    /// so the reload flag is set only after a one-word block that follows DMA
-    /// start. Pass both values to [`Self::service_audio_dma_word`] unchanged.
+    /// The reload flag means the length counter is empty, so this word must
+    /// load it. A block's last word normally has done so already, but not for
+    /// a one-word block that follows DMA start, or when DMA takes over from
+    /// manual playback. Pass both values to [`Self::service_audio_dma_word`]
+    /// unchanged.
     #[must_use]
     pub fn audio_dma_request(&self, channel: u8) -> Option<(u32, bool)> {
         let channel = self.audio.unsettled().get(usize::from(channel))?;

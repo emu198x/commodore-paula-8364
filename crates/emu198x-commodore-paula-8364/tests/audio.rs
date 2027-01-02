@@ -480,12 +480,12 @@ fn reset_clears_all_audio_registers_and_irq() {
     assert_eq!(p.intreq(), 0);
 }
 
-/// When a player rewrites AUDxLC and AUDxLEN, relative to block A's last word.
+/// What a player rewrites, and when, relative to block A's last word.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Rewrite {
-    BeforeLastWord,
-    BeforeInterrupt,
-    AfterInterrupt,
+    BothBeforeLastWord,
+    LengthBeforeInterrupt,
+    BothAfterInterrupt,
 }
 
 /// Addresses fetched when a three-word block at 0x1000 is followed by a
@@ -508,12 +508,14 @@ fn fetches_around_rewrite(rewrite: Rewrite, retained: bool, count: usize) -> Vec
         p.write_intreq(INT_AUD0);
         // The dummy word comes first, so block A's last word is the fourth.
         let due = match rewrite {
-            Rewrite::BeforeLastWord => fetched.len() == 3,
-            Rewrite::BeforeInterrupt => fetched.len() == 4,
-            Rewrite::AfterInterrupt => fetched.len() == 4 && interrupt,
+            Rewrite::BothBeforeLastWord => fetched.len() == 3,
+            Rewrite::LengthBeforeInterrupt => fetched.len() == 4,
+            Rewrite::BothAfterInterrupt => fetched.len() == 4 && interrupt,
         };
         if due && !rewritten {
-            p.write_audio(0, AudioField::LcLo, 0x2000);
+            if rewrite != Rewrite::LengthBeforeInterrupt {
+                p.write_audio(0, AudioField::LcLo, 0x2000);
+            }
             p.write_audio(0, AudioField::Len, 2);
             rewritten = true;
         }
@@ -548,9 +550,13 @@ fn fetches_around_rewrite(rewrite: Rewrite, retained: bool, count: usize) -> Vec
 // word arrives (`lencntrld` if `lenfin & AUDxON & AUDxDAT`). "Joining Tones"
 // says the interrupt follows once both registers have been read, so that a
 // player can then write them for the next block.
+//
+// Neither says whether an AUDxLC write between the last word's arrival and the
+// interrupt is too late: Agnus reloads the pointer, on its own schedule. No test
+// here covers that case.
 
 #[test]
-fn a_rewrite_after_the_last_word_arrives_waits_for_the_block_after_next() {
+fn a_rewrite_after_the_interrupt_waits_for_the_block_after_next() {
     let expected = [
         0x1000, // dummy
         0x1000, 0x1002, 0x1004, // block A
@@ -558,15 +564,47 @@ fn a_rewrite_after_the_last_word_arrives_waits_for_the_block_after_next() {
         0x2000, 0x2002, // block B
         0x2000,
     ];
-    for rewrite in [Rewrite::BeforeInterrupt, Rewrite::AfterInterrupt] {
-        for retained in [false, true] {
-            assert_eq!(
-                fetches_around_rewrite(rewrite, retained, expected.len()),
-                expected,
-                "{rewrite:?}, retained={retained}"
-            );
-        }
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::BothAfterInterrupt, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
     }
+}
+
+#[test]
+fn a_length_written_between_the_last_word_and_the_interrupt_waits_too() {
+    let expected = [
+        0x1000, // dummy
+        0x1000, 0x1002, 0x1004, // block A
+        0x1000, 0x1002, 0x1004, // three words already loaded
+        0x1000, 0x1002, // the new length
+        0x1000,
+    ];
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::LengthBeforeInterrupt, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
+    }
+}
+
+#[test]
+fn dma_taking_over_from_manual_playback_asks_for_a_reload() {
+    let mut p = Paula8364::new();
+    p.write_audio(0, AudioField::LcLo, 0x3000);
+    p.write_audio(0, AudioField::Len, 3);
+    p.write_audio(0, AudioField::Per, 16);
+    p.write_audio(0, AudioField::Dat, 0x1122);
+    p.tick_audio_cck(0, None, zero_reader);
+
+    let request = (0..64).find_map(|_| {
+        p.tick_audio_cck(DMA_MASTER | DMA_AUD0, None, zero_reader);
+        p.audio_dma_request(0)
+    });
+    assert_eq!(request, Some((0x3000, true)));
 }
 
 #[test]
@@ -579,7 +617,7 @@ fn a_rewrite_before_the_last_word_arrives_sets_the_next_block() {
     ];
     for retained in [false, true] {
         assert_eq!(
-            fetches_around_rewrite(Rewrite::BeforeLastWord, retained, expected.len()),
+            fetches_around_rewrite(Rewrite::BothBeforeLastWord, retained, expected.len()),
             expected,
             "retained={retained}"
         );
