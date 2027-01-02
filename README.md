@@ -95,6 +95,12 @@ These are places where I don't know that the crate is right.
 - **Timing inside a whole machine.** The audio tests grant DMA slots by
   hand. They show Paula's own counters are right; they do not show its
   phase against the rest of the Amiga.
+- **When a block's start address is taken.** The crate loads AUDxLC for the
+  next block as the current block's last word arrives. The *Hardware
+  Reference Manual* times the length counter there (figure 5-8), but leaves
+  open exactly when Agnus reloads its pointer. Writing AUDxLC after the audio
+  interrupt is safe either way. A probe on a real Amiga, moving the write one
+  clock at a time, would settle it.
 - **Analogue output.** Sample amplitudes are the manual's nominal values.
   The crate has no measured model of the output stage, its noise or its
   distortion.

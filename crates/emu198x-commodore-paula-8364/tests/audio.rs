@@ -479,3 +479,175 @@ fn reset_clears_all_audio_registers_and_irq() {
     assert_eq!(p.read_audio(0, AudioField::Per), AUDIO_MIN_PERIOD_CCK);
     assert_eq!(p.intreq(), 0);
 }
+
+/// What a player rewrites, and when, relative to block A's last word.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rewrite {
+    BothBeforeLastWord,
+    LengthBeforeInterrupt,
+    BothAfterInterrupt,
+    /// Block A is a single word, and the first after DMA start.
+    LengthAfterOneWordStart,
+}
+
+/// Addresses fetched when a block at 0x1000, normally three words, is followed by a
+/// two-word block at 0x2000. Slots come well after each request, which leaves
+/// room to write between an interrupt and the fetch that follows it.
+fn fetches_around_rewrite(rewrite: Rewrite, retained: bool, count: usize) -> Vec<u32> {
+    const SLOT_DELAY: u32 = 8;
+    let dma = DMA_MASTER | DMA_AUD0;
+    let mut p = Paula8364::new();
+    p.write_audio(0, AudioField::LcLo, 0x1000);
+    let one_word = rewrite == Rewrite::LengthAfterOneWordStart;
+    p.write_audio(0, AudioField::Len, if one_word { 1 } else { 3 });
+    p.write_audio(0, AudioField::Per, 16);
+
+    let mut fetched = Vec::new();
+    let mut waited = 0;
+    let mut rewritten = false;
+    for _ in 0..2_000 {
+        p.begin_audio_cck();
+        let interrupt = p.intreq() & INT_AUD0 != 0;
+        p.write_intreq(INT_AUD0);
+        // The dummy word comes first, so block A's last word is the fourth.
+        let due = match rewrite {
+            Rewrite::BothBeforeLastWord => fetched.len() == 3,
+            Rewrite::LengthBeforeInterrupt => fetched.len() == 4,
+            Rewrite::BothAfterInterrupt => fetched.len() == 4 && interrupt,
+            Rewrite::LengthAfterOneWordStart => fetched.len() == 2,
+        };
+        if due && !rewritten {
+            if matches!(
+                rewrite,
+                Rewrite::BothBeforeLastWord | Rewrite::BothAfterInterrupt
+            ) {
+                p.write_audio(0, AudioField::LcLo, 0x2000);
+            }
+            p.write_audio(0, AudioField::Len, 2);
+            rewritten = true;
+        }
+
+        let mut slot = None;
+        if let Some((address, reload)) = p.audio_dma_request(0) {
+            waited += 1;
+            if waited == SLOT_DELAY {
+                waited = 0;
+                fetched.push(address);
+                if retained {
+                    p.service_audio_dma_word(0, address, reload, 0);
+                } else {
+                    slot = Some(0);
+                }
+            }
+        }
+        p.finish_audio_cck(dma, slot, |address| {
+            assert_eq!(Some(&(address & !1)), fetched.last());
+            0
+        });
+        if fetched.len() == count {
+            break;
+        }
+    }
+    assert!(rewritten, "the rewrite point must be reached");
+    fetched
+}
+
+// Commodore-Amiga, *Amiga Hardware Reference Manual*, 3rd ed. (Addison-Wesley,
+// 1991), chapter 5. Figure 5-8 reloads the length counter as the block's last
+// word arrives (`lencntrld` if `lenfin & AUDxON & AUDxDAT`). "Joining Tones"
+// says the interrupt follows once both registers have been read, so that a
+// player can then write them for the next block.
+//
+// Neither says whether an AUDxLC write between the last word's arrival and the
+// interrupt is too late: Agnus reloads the pointer, on its own schedule. No test
+// here covers that case.
+
+#[test]
+fn a_rewrite_after_the_interrupt_waits_for_the_block_after_next() {
+    let expected = [
+        0x1000, // dummy
+        0x1000, 0x1002, 0x1004, // block A
+        0x1000, 0x1002, 0x1004, // already loaded when the rewrite came
+        0x2000, 0x2002, // block B
+        0x2000,
+    ];
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::BothAfterInterrupt, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
+    }
+}
+
+#[test]
+fn a_length_written_between_the_last_word_and_the_interrupt_waits_too() {
+    let expected = [
+        0x1000, // dummy
+        0x1000, 0x1002, 0x1004, // block A
+        0x1000, 0x1002, 0x1004, // three words already loaded
+        0x1000, 0x1002, // the new length
+        0x1000,
+    ];
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::LengthBeforeInterrupt, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
+    }
+}
+
+#[test]
+fn a_one_word_start_plays_twice_before_a_new_length_loads() {
+    // Fig. 5-8 never counts below one, and 101→010 doesn't test `lenfin`. So
+    // the counter still reads one when the second real word arrives, and only
+    // that word reloads it.
+    let expected = [
+        0x1000, // dummy
+        0x1000, // the one-word block
+        0x1000, // again: the counter still reads one
+        0x1000, 0x1002, // the new length
+        0x1000,
+    ];
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::LengthAfterOneWordStart, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
+    }
+}
+
+#[test]
+fn dma_taking_over_from_manual_playback_asks_for_a_reload() {
+    let mut p = Paula8364::new();
+    p.write_audio(0, AudioField::LcLo, 0x3000);
+    p.write_audio(0, AudioField::Len, 3);
+    p.write_audio(0, AudioField::Per, 16);
+    p.write_audio(0, AudioField::Dat, 0x1122);
+    p.tick_audio_cck(0, None, zero_reader);
+
+    let request = (0..64).find_map(|_| {
+        p.tick_audio_cck(DMA_MASTER | DMA_AUD0, None, zero_reader);
+        p.audio_dma_request(0)
+    });
+    assert_eq!(request, Some((0x3000, true)));
+}
+
+#[test]
+fn a_rewrite_before_the_last_word_arrives_sets_the_next_block() {
+    let expected = [
+        0x1000, // dummy
+        0x1000, 0x1002, 0x1004, // block A
+        0x2000, 0x2002, // block B
+        0x2000,
+    ];
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::BothBeforeLastWord, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
+    }
+}
