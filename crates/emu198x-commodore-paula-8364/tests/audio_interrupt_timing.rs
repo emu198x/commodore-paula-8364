@@ -61,7 +61,7 @@ fn dma_loop_interrupts_wait_for_the_selected_byte_transition_and_irq_delay() {
                             && time >= arrival
                             && let Some((address, reload)) = p.audio_dma_request(source as u8)
                         {
-                            assert!(reload, "one-word buffer must wrap");
+                            assert_eq!(address, 0x1000, "one-word buffer must wrap");
                             p.service_audio_dma_word(source as u8, address, reload, 0x3344);
                             delivered = true;
                         }

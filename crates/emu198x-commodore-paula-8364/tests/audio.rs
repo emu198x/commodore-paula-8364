@@ -486,9 +486,11 @@ enum Rewrite {
     BothBeforeLastWord,
     LengthBeforeInterrupt,
     BothAfterInterrupt,
+    /// Block A is a single word, and the first after DMA start.
+    LengthAfterOneWordStart,
 }
 
-/// Addresses fetched when a three-word block at 0x1000 is followed by a
+/// Addresses fetched when a block at 0x1000, normally three words, is followed by a
 /// two-word block at 0x2000. Slots come well after each request, which leaves
 /// room to write between an interrupt and the fetch that follows it.
 fn fetches_around_rewrite(rewrite: Rewrite, retained: bool, count: usize) -> Vec<u32> {
@@ -496,7 +498,8 @@ fn fetches_around_rewrite(rewrite: Rewrite, retained: bool, count: usize) -> Vec
     let dma = DMA_MASTER | DMA_AUD0;
     let mut p = Paula8364::new();
     p.write_audio(0, AudioField::LcLo, 0x1000);
-    p.write_audio(0, AudioField::Len, 3);
+    let one_word = rewrite == Rewrite::LengthAfterOneWordStart;
+    p.write_audio(0, AudioField::Len, if one_word { 1 } else { 3 });
     p.write_audio(0, AudioField::Per, 16);
 
     let mut fetched = Vec::new();
@@ -511,9 +514,13 @@ fn fetches_around_rewrite(rewrite: Rewrite, retained: bool, count: usize) -> Vec
             Rewrite::BothBeforeLastWord => fetched.len() == 3,
             Rewrite::LengthBeforeInterrupt => fetched.len() == 4,
             Rewrite::BothAfterInterrupt => fetched.len() == 4 && interrupt,
+            Rewrite::LengthAfterOneWordStart => fetched.len() == 2,
         };
         if due && !rewritten {
-            if rewrite != Rewrite::LengthBeforeInterrupt {
+            if matches!(
+                rewrite,
+                Rewrite::BothBeforeLastWord | Rewrite::BothAfterInterrupt
+            ) {
                 p.write_audio(0, AudioField::LcLo, 0x2000);
             }
             p.write_audio(0, AudioField::Len, 2);
@@ -585,6 +592,27 @@ fn a_length_written_between_the_last_word_and_the_interrupt_waits_too() {
     for retained in [false, true] {
         assert_eq!(
             fetches_around_rewrite(Rewrite::LengthBeforeInterrupt, retained, expected.len()),
+            expected,
+            "retained={retained}"
+        );
+    }
+}
+
+#[test]
+fn a_one_word_start_plays_twice_before_a_new_length_loads() {
+    // Fig. 5-8 never counts below one, and 101→010 doesn't test `lenfin`. So
+    // the counter still reads one when the second real word arrives, and only
+    // that word reloads it.
+    let expected = [
+        0x1000, // dummy
+        0x1000, // the one-word block
+        0x1000, // again: the counter still reads one
+        0x1000, 0x1002, // the new length
+        0x1000,
+    ];
+    for retained in [false, true] {
+        assert_eq!(
+            fetches_around_rewrite(Rewrite::LengthAfterOneWordStart, retained, expected.len()),
             expected,
             "retained={retained}"
         );
